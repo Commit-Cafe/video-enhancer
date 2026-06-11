@@ -1,0 +1,36 @@
+# ===== Node / package manager =====
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.pnpm-store/
+
+# ===== Build output =====
+dist/
+dist-app/
+dist-app*/
+release/
+dist-electron/
+
+# ===== Runtime artifacts =====
+.env
+.env.local
+.env.*.local
+.electron-cache/
+.trae/
+.uploads/
+electron.asar
+
+# ===== Editor / OS =====
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ===== Logs =====
+logs/
+*.log
