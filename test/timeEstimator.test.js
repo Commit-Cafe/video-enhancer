@@ -35,21 +35,20 @@ describe('TimeEstimator', () => {
       expect(r.breakdown.interpolate).toBe(0);
     });
 
-    it('matches manual decode + encode + mux baseline for bitrate-only', () => {
-      // For bitrate-30 / no-change on 1920x1080x30fps x 60s, upscale=0, interpolate=0.
-      // decode = 60 * 0.5 = 30
+    it('matches manual encode baseline for bitrate-only re-encode', () => {
+      // bitrate-30 / no-change takes the re-encode branch (BRANCH C in
+      // taskQueue): a single NVENC transcode of the source file with the
+      // new bitrate. There is no separate decode or mux phase.
       // encode = 60 * 0.35 = 21
-      // mux    = 5
-      // subtotal = 56
-      // total   = 56 * 1.10 = 61.6 -> rounded 62
+      // total  = 21 * 1.10 = 23.1 -> rounded 23
       const r = est.estimateTask({
         width: 1920, height: 1080, fps: 30, duration: 60,
         qualityPreset: 'bitrate-30', frameRatePreset: 'no-change',
       });
-      expect(r.breakdown.decode).toBe(30);
+      expect(r.breakdown.decode).toBe(0);
       expect(r.breakdown.encode).toBe(21);
-      expect(r.breakdown.mux).toBe(5);
-      expect(r.totalSeconds).toBe(62);
+      expect(r.breakdown.mux).toBe(0);
+      expect(r.totalSeconds).toBe(23);
     });
 
     it('formats time as expected', () => {

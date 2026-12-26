@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   estimateTempBytes,
   formatBytes,
+  classifySpace,
 } from '../electron/services/diskSpace.js';
 
 describe('diskSpace', () => {
@@ -57,6 +58,45 @@ describe('diskSpace', () => {
 
     it('handles sub-unit values', () => {
       expect(formatBytes(500)).toBe('500.0 B');
+    });
+  });
+
+  describe('classifySpace', () => {
+    // Pure function — no I/O, deterministic. This is what the disk guards
+    // (pre-flight + per-phase) rely on to decide warn vs hard-block.
+    it('is ok when free meets the requirement', () => {
+      const r = classifySpace(200, 100);
+      expect(r.ok).toBe(true);
+      expect(r.fatal).toBe(false);
+      expect(r.message).toBe(null);
+    });
+
+    it('is ok at exactly the requirement boundary', () => {
+      const r = classifySpace(100, 100);
+      expect(r.ok).toBe(true);
+    });
+
+    it('warns (non-fatal) when short but above the fatal threshold', () => {
+      // need 100, fatal at 50. 60 is short of need but above fatal line.
+      const r = classifySpace(60, 100, 0.5);
+      expect(r.ok).toBe(false);
+      expect(r.fatal).toBe(false);
+      expect(r.message).toMatch(/仅剩/);
+      expect(r.message).not.toMatch(/严重不足/);
+    });
+
+    it('is fatal when free is below fatalThreshold of required', () => {
+      // need 100, fatal at 50. 40 < 50 → fatal.
+      const r = classifySpace(40, 100, 0.5);
+      expect(r.ok).toBe(false);
+      expect(r.fatal).toBe(true);
+      expect(r.message).toMatch(/严重不足/);
+    });
+
+    it('respects a custom fatal threshold', () => {
+      // Strict: block unless at least 90% available.
+      expect(classifySpace(85, 100, 0.9).fatal).toBe(true);
+      expect(classifySpace(95, 100, 0.9).fatal).toBe(false);
     });
   });
 });

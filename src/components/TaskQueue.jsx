@@ -1,7 +1,42 @@
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import { STATUS_LABELS, PHASE_LABELS } from '../utils/format';
 import { formatTimeEstimate } from '../utils/format';
 import { getElectronAPI } from '../lib/electron.js';
+
+/**
+ * Live elapsed-seconds ticker.
+ *
+ * The main process only pushes an `elapsed` value when it emits a progress
+ * event (throttled to ~8/s, and not at all during phases like mux that have
+ * no progress callback). Without a local clock the displayed timer would
+ * freeze between pushes. This hook re-derives elapsed once per second from
+ * the task's `startTime` epoch (also pushed by the main process) so the UI
+ * keeps ticking smoothly.
+ *
+ * Ticks only while the task is actively processing. Paused / finished tasks
+ * freeze at their last value — which matches the "resume restarts from 0"
+ * semantics on the backend (a resumed task gets a fresh startTime).
+ */
+function useLiveElapsed(task) {
+  const [tick, setTick] = useState(0);
+  const timerRef = useRef(null);
+
+  useEffect(() => {
+    const active = task.status === 'processing' && task.startTime;
+    if (!active) return undefined;
+    timerRef.current = setInterval(() => setTick((n) => n + 1), 1000);
+    return () => { if (timerRef.current) clearInterval(timerRef.current); };
+  }, [task.status, task.startTime]);
+
+  // Reference tick so the linter doesn't complain it's unused; the state
+  // change itself is what triggers re-render with a fresh Date.now().
+  void tick;
+
+  if (task.status === 'processing' && task.startTime) {
+    return Math.max(0, (Date.now() - task.startTime) / 1000);
+  }
+  return task.elapsed || 0;
+}
 
 const TABS = [
   { key: 'queued',      label: '待处理', icon: '⏳' },
@@ -23,6 +58,27 @@ export default function TaskQueue({
   const [expanded, setExpanded] = useState(false);
   const [activeTab, setActiveTab] = useState('queued');
   const [pendingCancelAll, setPendingCancelAll] = useState(false);
+  const [gpuStats, setGpuStats] = useState(null);
+
+  // Poll GPU stats every 5s while a batch is running, so the user can spot
+  // thermal / VRAM pressure at a glance. Stops when idle to avoid waking
+  // nvidia-smi in the background.
+  useEffect(() => {
+    if (!isProcessing) {
+      setGpuStats(null);
+      return;
+    }
+    let active = true;
+    const poll = async () => {
+      try {
+        const stats = await getElectronAPI().getGpuStats();
+        if (active && stats && stats.nvidiaAvailable) setGpuStats(stats);
+      } catch (_) { /* GPU query best-effort */ }
+    };
+    poll();
+    const timer = setInterval(poll, 5000);
+    return () => { active = false; clearInterval(timer); };
+  }, [isProcessing]);
 
   const toggleDrawer = useCallback(() => setExpanded((v) => !v), []);
 
@@ -60,7 +116,6 @@ export default function TaskQueue({
   }, [tasks]);
 
   const completedCount = tasks.filter(t => t.status === 'complete').length;
-  const errorCount = tasks.filter(t => t.status === 'error').length;
   const totalCount = tasks.length;
   const overallProgress = totalCount > 0 ? completedCount / totalCount : 0;
 
@@ -73,19 +128,15 @@ export default function TaskQueue({
         aria-expanded={expanded} aria-label={expanded ? '收起任务队列' : '展开任务队列'}>
         <div className="task-queue-toggle-handle" />
         <div className="task-queue-toggle-left">
-          <span className="task-queue-toggle-icon">▲</span>
+          <span className="task-queue-toggle-icon">▶</span>
           <span className="task-queue-toggle-title">
-            任务队列 ({completedCount}/{totalCount} 完成)
+            任务队列 {totalCount > 0 && `${completedCount}/${totalCount}`}
           </span>
         </div>
         <div className="task-queue-toggle-progress">
           {isProcessing && (
             <span className="spinner" />
           )}
-          <div className="task-queue-toggle-bar">
-            <div className="task-queue-toggle-bar-fill"
-              style={{ width: `${overallProgress * 100}%` }} />
-          </div>
           <span className="task-queue-toggle-pct">{Math.round(overallProgress * 100)}%</span>
         </div>
       </div>
@@ -120,6 +171,18 @@ export default function TaskQueue({
             </div>
             <span className="progress-text">{Math.round(overallProgress * 100)}%</span>
           </div>
+          {isProcessing && gpuStats && (
+            <div
+              className={`task-queue-gpu-row ${
+                gpuStats.temperature >= 90 || gpuStats.gpuUtilization >= 95 ? 'gpu-warn' : ''
+              }`}
+              title={`GPU 利用率 ${gpuStats.gpuUtilization}%`}
+            >
+              <span>🌡 {gpuStats.temperature}°C</span>
+              <span>显存 {gpuStats.vramUsed}/{gpuStats.vramTotal}MB</span>
+              <span>利用率 {gpuStats.gpuUtilization}%</span>
+            </div>
+          )}
         </div>
 
         {/* Tab bar */}
@@ -182,17 +245,38 @@ export default function TaskQueue({
 
 function TaskItem({ task, onCancel, isProcessing }) {
   const isCancellable = task.status === 'queued' || task.status === 'processing';
+  const [copied, setCopied] = useState(false);
+  // Live ticking elapsed for the active task; frozen final value otherwise.
+  const elapsed = useLiveElapsed(task);
+
+  const handleCopyError = async () => {
+    try {
+      await navigator.clipboard.writeText(task.error || '');
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch (_) { /* clipboard may be unavailable in some contexts */ }
+  };
+
+  const isActive = task.status === 'processing' || task.status === 'paused';
+  const isTerminal = task.status === 'complete' || task.status === 'error' || task.status === 'cancelled';
 
   return (
     <div className={`task-item task-${task.status}`}>
       <div className="task-item-header">
         <span className="task-item-name">{task.fileName}</span>
-        <span className={`task-status status-${task.status}`} aria-live="polite">
-          {STATUS_LABELS[task.status] || task.status}
-        </span>
+        <div className="task-item-header-right">
+          <span className={`task-status status-${task.status}`} aria-live="polite">
+            {STATUS_LABELS[task.status] || task.status}
+          </span>
+          {isCancellable && isProcessing && (
+            <button className="btn-cancel-task" onClick={onCancel} aria-label={`取消任务 ${task.fileName}`}>
+              取消
+            </button>
+          )}
+        </div>
       </div>
 
-      {(task.status === 'processing' || task.status === 'paused') && (
+      {isActive && (
         <div className="task-progress">
           <div className="task-phase-label">
             {PHASE_LABELS[task.phase] || task.phase}
@@ -201,28 +285,43 @@ function TaskItem({ task, onCancel, isProcessing }) {
             <div className="progress-bar-fill" style={{ width: `${task.progress * 100}%` }} />
           </div>
           <span className="progress-text">{Math.round(task.progress * 100)}%</span>
-          {task.elapsed > 0 && (
-            <span className="task-elapsed">已用时 {formatTimeEstimate(task.elapsed)}</span>
+          {elapsed > 0 && (
+            <span className="task-elapsed">已用时 {formatTimeEstimate(elapsed)}</span>
           )}
         </div>
       )}
 
+      {/* Final duration for finished tasks — the active block above
+          unmounts on completion, so without this the user would lose the
+          timing info the moment a task ends. */}
+      {isTerminal && elapsed > 0 && (
+        <div className="task-final-time">总用时 {formatTimeEstimate(elapsed)}</div>
+      )}
+
       {task.status === 'complete' && task.outputPath && (
         <div className="task-output">
-          输出: {task.outputPath}
+          <span className="task-output-path" title={task.outputPath}>{task.outputPath}</span>
+          <button
+            className="btn-open-folder"
+            onClick={() => getElectronAPI().showItemInFolder(task.outputPath)}
+            aria-label="在文件夹中显示"
+          >
+            打开文件夹
+          </button>
         </div>
       )}
 
       {task.status === 'error' && task.error && (
         <div className="task-error-detail">
-          {task.error}
+          <span className="task-error-text">{task.error}</span>
+          <button
+            className="btn-copy-error"
+            onClick={handleCopyError}
+            aria-label="复制错误详情"
+          >
+            {copied ? '已复制' : '复制详情'}
+          </button>
         </div>
-      )}
-
-      {isCancellable && isProcessing && (
-        <button className="btn-cancel-task" onClick={onCancel} aria-label={`取消任务 ${task.fileName}`}>
-          取消
-        </button>
       )}
     </div>
   );

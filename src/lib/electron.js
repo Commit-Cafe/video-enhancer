@@ -29,6 +29,7 @@ const FALLBACK = {
   openOutputDir: async () => null,
   getGpuStats: async () => ({}),
   openExternal: () => {},
+  showItemInFolder: () => {},
   getPathForFile: () => '',
   confirmDialog: async () => true,
   getSettings: async () => ({

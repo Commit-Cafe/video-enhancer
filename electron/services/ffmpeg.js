@@ -45,9 +45,18 @@ class FFmpegService {
     // Use image2pipe to output PNG frames through stdout.
     // This avoids the image2 muxer's %08d.png pattern which is broken
     // on some Windows FFmpeg builds.
+    //
+    // -hwaccel cuda: decode on NVDEC instead of the CPU. PNG encoding still
+    //   runs on the CPU (there's no GPU PNG encoder), but moving the H.264/
+    //   HEVC decode off the CPU removes a bottleneck and frees cycles for the
+    //   PNG encode that follows. We DON'T pin -hwaccel_output_format cuda
+    //   here because the frames need to come back to host memory to be
+    //   written as PNG — keeping the default (system memory) output avoids a
+    //   pointless GPU→CPU copy.
     const args = [
       '-hide_banner',
       '-loglevel', 'info',
+      '-hwaccel', 'cuda',
       '-i', inputPath,
       '-f', 'image2pipe',
       '-c:v', 'png',
@@ -81,9 +90,11 @@ class FFmpegService {
       '-loglevel', 'info',
       '-framerate', String(fps),
       '-i', path.join(framesDir, '%08d.png'),
+      // Let NVENC pick its own thread count. The image2 demuxer + PNG decode
+      // are CPU-bound; -threads 0 lets FFmpeg parallelize frame reads/decodes
+      // across cores so the GPU encoder isn't starved waiting on PNG I/O.
+      '-threads', '0',
     ];
-
-    // Build filter chain: scale + fps adjustment
     const filters = [];
     const needScale = scaleWidth !== width || scaleHeight !== height;
     if (needScale) {
@@ -145,53 +156,59 @@ class FFmpegService {
       }
 
       proc.stdout.on('data', (chunk) => {
-        frameBuffer = Buffer.concat([frameBuffer, chunk]);
+        // NOTE: this handler runs once per stdout 'data' event. The buffer
+        // scan MUST be incremental (start from `searchFrom`, not 0), and the
+        // buffer MUST be trimmed after each event — otherwise old PNG
+        // signatures pile up and get re-matched on every chunk, producing a
+        // quadratic explosion of duplicate / 0-byte frame files.
+        frameBuffer = frameBuffer.length
+          ? Buffer.concat([frameBuffer, chunk])
+          : chunk;
 
         // Scan for PNG signatures to find frame boundaries.
-        // Each PNG signature marks the START of a new frame.
-        // When we find the N+1-th signature, everything from the N-th
-        // signature to the N+1-th is a complete PNG file.
-        let offset = 0;
+        // Each PNG signature marks the START of a new frame. When we find the
+        // N+1-th signature, the bytes from the N-th signature up to (but not
+        // including) the N+1-th are one complete PNG file.
+        //
+        // `searchFrom` is always > the position of the signature we just
+        // emitted, so we never re-match a signature we already processed.
+        let searchFrom = 0;
         while (true) {
-          const sigPos = frameBuffer.indexOf(PNG_SIGNATURE, offset);
+          const sigPos = frameBuffer.indexOf(PNG_SIGNATURE, searchFrom);
           if (sigPos === -1) break;
 
           if (lastSigPos >= 0) {
-            // We have a complete frame: from lastSigPos to sigPos
+            // Complete frame: bytes [lastSigPos, sigPos) form one PNG.
             const pngData = frameBuffer.slice(lastSigPos, sigPos);
-            const framePath = path.join(outputDir, String(frameIndex).padStart(8, '0') + '.png');
-            fs.writeFileSync(framePath, pngData);
-            frameIndex++;
+            if (pngData.length > 0) {
+              const framePath = path.join(outputDir, String(frameIndex).padStart(8, '0') + '.png');
+              fs.writeFileSync(framePath, pngData);
+              frameIndex++;
 
-            if (onProgress && totalFrames > 0) {
-              onProgress({
-                phase: 'decode',
-                currentFrame: frameIndex,
-                totalFrames,
-                progress: Math.min(frameIndex / totalFrames, 1),
-              });
+              if (onProgress && totalFrames > 0) {
+                onProgress({
+                  phase: 'decode',
+                  currentFrame: frameIndex,
+                  totalFrames,
+                  progress: Math.min(frameIndex / totalFrames, 1),
+                });
+              }
             }
           }
-
           lastSigPos = sigPos;
-          offset = sigPos + 1;
+          // Advance past THIS signature so the next indexOf can't match it
+          // again. sigPos+1 (not +8) is fine — indexOf won't re-match the
+          // leading byte at sigPos, and we need the remaining 7 signature
+          // bytes to stay in case they form part of the next match window.
+          searchFrom = sigPos + 1;
         }
 
-        // Keep only unprocessed tail in the buffer (from last signature onward)
+        // Trim everything we've already written to disk. Only the in-progress
+        // tail (from the last seen signature onward) needs to stay buffered
+        // until the next signature arrives and completes it.
         if (lastSigPos >= 0) {
-          // Don't discard data starting from the last signature —
-          // it might be an incomplete frame still being written.
-          // Instead, discard everything BEFORE the last signature only
-          // after we know it's safe.
-          // Actually, we only discard when we've already processed it.
-          // The lastSigPos data hasn't been saved yet (waiting for next signature).
-          // So keep from lastSigPos onward:
-          if (lastSigPos > 0 && frameBuffer.length > 50 * 1024 * 1024) {
-            // Prevent unbounded memory growth: trim if buffer exceeds 50 MB
-            // and we have at least one unsaved signature
-            frameBuffer = frameBuffer.slice(lastSigPos);
-            lastSigPos = 0;
-          }
+          frameBuffer = frameBuffer.slice(lastSigPos);
+          lastSigPos = 0;
         }
       });
 
@@ -304,12 +321,17 @@ class FFmpegService {
    * @param {string}  sourcePath  - Original video (for audio extraction)
    * @param {string}  videoPath   - Processed video (no audio)
    * @param {string}  outputPath  - Final output path
-   * @param {object}  [options]   - { srtPath?: string }
+   * @param {object}  [options]   - { srtPath?: string, subtitleStyle?: string }
    * @param {function} [onSpawn]  - Called with child process right after spawn
    */
   muxAudio(sourcePath, videoPath, outputPath, options = null, onSpawn = null) {
     const srtPath = (options && options.srtPath) || null;
     const hasSubtitles = srtPath && fs.existsSync(srtPath);
+    // Caller (taskQueue) builds the libass style string scaled to the video
+    // resolution via subtitleService.buildSubtitleStyle. Fall back to a sane
+    // 1080p default if not provided.
+    const subtitleStyle = (options && options.subtitleStyle) ||
+      'FontSize=16,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1,MarginV=22,Alignment=2';
 
     let args;
     if (hasSubtitles) {
@@ -320,7 +342,7 @@ class FFmpegService {
         '-hide_banner', '-loglevel', 'info',
         '-i', videoPath,             // 0: processed video (no audio)
         '-i', sourcePath,            // 1: original video (has audio)
-        '-vf', `subtitles='${escapedSrt}':force_style='FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,MarginV=30'`,
+        '-vf', `subtitles='${escapedSrt}':force_style='${subtitleStyle}'`,
         '-map', '0:v',
         '-map', '1:a?',
         '-c:v', 'h264_nvenc',
@@ -369,6 +391,122 @@ class FFmpegService {
         reject(new Error(`Failed to start FFmpeg mux: ${err.message}`));
       });
     });
+  }
+
+  /**
+   * Re-encode a whole video file in place (NVENC), applying a new bitrate
+   * and/or HDR colour metadata. Used by the bitrate/HDR presets when no
+   * frame-level processing (upscale / interpolate) is needed.
+   *
+   * Audio is copied from the source and re-encoded to AAC so the output is
+   * self-contained in a single pass.
+   *
+   * @param {string} sourcePath  - Original video (video + audio)
+   * @param {string} outputPath  - Final output path
+   * @param {object} opts        - { width, height, fps, bitrate, codec, hdr }
+   * @param {function} [onProgress] - Progress callback ({ progress: 0-1 })
+   * @param {function} [onSpawn]    - Called with child process right after spawn
+   */
+  reencode(sourcePath, outputPath, opts = {}, onProgress = null, onSpawn = null) {
+    const args = this.buildReencodeArgs(sourcePath, outputPath, opts);
+
+    return new Promise((resolve, reject) => {
+      const proc = spawn(this.ffmpegPath, args);
+      let stderrData = '';
+
+      if (typeof onSpawn === 'function') {
+        try { onSpawn(proc); } catch (_) { /* ignore hook errors */ }
+      }
+
+      proc.stderr.on('data', (data) => {
+        const text = data.toString();
+        stderrData += text;
+
+        // Parse total duration once so we can report 0-1 progress.
+        if (!this._reencodeDurationMs) {
+          const durMatch = stderrData.match(/Duration:\s*(\d+):(\d+):(\d+\.\d+)/);
+          if (durMatch) {
+            this._reencodeDurationMs =
+              (Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3])) * 1000;
+          }
+        }
+        const timeMatch = text.match(/time=\s*(\d+):(\d+):(\d+\.\d+)/);
+        if (timeMatch && onProgress && this._reencodeDurationMs > 0) {
+          const curMs =
+            (Number(timeMatch[1]) * 3600 + Number(timeMatch[2]) * 60 + Number(timeMatch[3])) * 1000;
+          onProgress({
+            phase: 'encode',
+            progress: Math.min(curMs / this._reencodeDurationMs, 1),
+          });
+        }
+      });
+
+      proc.on('close', (code) => {
+        this._reencodeDurationMs = 0;
+        if (code === 0) {
+          resolve({ outputPath });
+        } else {
+          reject(new Error(`FFmpeg reencode failed with code ${code}: ${stderrData.slice(-500)}`));
+        }
+      });
+
+      proc.on('error', (err) => {
+        this._reencodeDurationMs = 0;
+        reject(new Error(`Failed to start FFmpeg reencode: ${err.message}`));
+      });
+    });
+  }
+
+  /**
+   * Build FFmpeg args for a whole-file NVENC re-encode.
+   * Mirrors the bitrate / HDR portion of buildEncodeArgs but takes a video
+   * file as input (with audio) instead of a frame sequence directory.
+   */
+  buildReencodeArgs(sourcePath, outputPath, opts = {}) {
+    const {
+      width = 0,
+      height = 0,
+      bitrate = null,
+      codec = 'h264',
+      hdr = false,
+    } = opts;
+
+    const encoder = codec === 'hevc' ? 'hevc_nvenc' : 'h264_nvenc';
+
+    const args = [
+      '-hide_banner',
+      '-loglevel', 'info',
+      '-i', sourcePath,
+      '-map', '0:v:0',
+      '-map', '0:a?',
+      '-c:v', encoder,
+      '-pix_fmt', hdr ? 'p010le' : 'yuv420p',
+    ];
+
+    // Bitrate. When caller passes an explicit bitrate (kbps) we use two-pass
+    // VBR caps; otherwise fall back to constant-quality (-cq) which is a
+    // sensible default for "re-encode at a comparable quality" tasks.
+    if (bitrate) {
+      args.push('-b:v', `${bitrate}k`);
+      args.push('-maxrate', `${Math.round(bitrate * 1.2)}k`);
+      args.push('-bufsize', `${Math.round(bitrate * 2)}k`);
+    } else {
+      args.push('-cq', '20');
+      args.push('-preset', 'p4');
+    }
+
+    if (hdr) {
+      args.push('-color_primaries', 'bt2020');
+      args.push('-color_trc', 'smpte2084');
+      args.push('-colorspace', 'bt2020nc');
+    }
+
+    args.push('-c:a', 'aac', '-b:a', '192k', '-y', outputPath);
+    // width/height are informational for callers; no forced scale here so
+    // HDR/bitrate presets preserve the source resolution exactly.
+    void width;
+    void height;
+    return args;
   }
 }
 

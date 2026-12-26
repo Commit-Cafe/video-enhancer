@@ -28,7 +28,8 @@ export function useTaskQueue({ videos, qualityPreset, frameRatePreset, subtitleE
           prev.map((t) =>
             t.id === data.taskId
               ? { ...t, status: data.status, phase: data.phase,
-                  progress: data.progress, elapsed: data.elapsed }
+                  progress: data.progress, startTime: data.startTime,
+                  elapsed: data.elapsed }
               : t,
           ),
         );
@@ -37,7 +38,12 @@ export function useTaskQueue({ videos, qualityPreset, frameRatePreset, subtitleE
         setTasks((prev) =>
           prev.map((t) =>
             t.id === data.taskId
-              ? { ...t, status: 'complete', progress: 1, outputPath: data.outputPath }
+              ? { ...t, status: 'complete', progress: 1,
+                  outputPath: data.outputPath,
+                  // Persist the authoritative final duration from the main
+                  // process (endTime - startTime) so the completed card can
+                  // show "总用时" instead of dropping the timing entirely.
+                  elapsed: data.elapsed != null ? data.elapsed : t.elapsed }
               : t,
           ),
         );
@@ -45,7 +51,10 @@ export function useTaskQueue({ videos, qualityPreset, frameRatePreset, subtitleE
       api.onTaskError((data) => {
         setTasks((prev) =>
           prev.map((t) =>
-            t.id === data.taskId ? { ...t, status: 'error', error: data.error } : t,
+            t.id === data.taskId
+              ? { ...t, status: 'error', error: data.error,
+                  elapsed: data.elapsed != null ? data.elapsed : t.elapsed }
+              : t,
           ),
         );
       }),
@@ -106,16 +115,28 @@ export function useTaskQueue({ videos, qualityPreset, frameRatePreset, subtitleE
       }));
     if (batchTasks.length === 0) return;
 
+    setBatchResult(null);
+    setWarning(null);
+
+    // Ask the main process to start. It may refuse (e.g. disk critically
+    // full) by returning { started: false, message }. In that case we do
+    // NOT enter processing state and surface the reason as a warning.
+    const result = await getElectronAPI().startBatch(batchTasks);
+    if (!result || result.started === false) {
+      setTasks([]);
+      setIsProcessing(false);
+      setIsPaused(false);
+      if (result && result.message) setWarning(result.message);
+      return;
+    }
+
     setTasks(batchTasks.map((t) => ({
       id: t.id, fileName: t.fileName,
       status: 'queued', phase: '', progress: 0, elapsed: 0,
-      outputPath: null, error: null,
+      startTime: null, outputPath: null, error: null,
     })));
     setIsProcessing(true);
     setIsPaused(false);
-    setBatchResult(null);
-    setWarning(null);
-    await getElectronAPI().startBatch(batchTasks);
   }, [videos, qualityPreset, frameRatePreset, subtitleEnabled, outputDir]);
 
   const cancelTask = useCallback(async (taskId) => {

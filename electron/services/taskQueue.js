@@ -1,9 +1,10 @@
 const { EventEmitter } = require('events');
 const path = require('path');
 const fs = require('fs');
-const os = require('os');
 const crypto = require('crypto');
 const { resolveParams } = require('./presets');
+const { buildSubtitleStyle } = require('./subtitleService');
+const { checkDriveSpace, estimateTempBytes } = require('./diskSpace');
 
 // Chinese labels for the user-facing error translator.
 const PHASE_LABEL = {
@@ -14,6 +15,15 @@ const PHASE_LABEL = {
   encode: '编码',
   mux: '合成音轨',
 };
+
+// Compact byte formatter for disk-full messages (kept local to avoid a
+// circular require on diskSpace.js, which already exports formatBytes).
+function formatBytesLocal(b) {
+  if (!Number.isFinite(b) || b <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const i = Math.min(units.length - 1, Math.floor(Math.log(b) / Math.log(1024)));
+  return `${(b / Math.pow(1024, i)).toFixed(1)} ${units[i]}`;
+}
 
 /**
  * Task Queue for batch video processing.
@@ -187,6 +197,15 @@ class TaskQueue extends EventEmitter {
       const needsInterpolate = targetFps > sourceFps;
       const needsSubtitle = !!task.subtitleEnabled;
       const needsFrameProcessing = needsUpscale || needsInterpolate;
+      // Bitrate / HDR presets don't change resolution or fps, but they DO
+      // require a full NVENC re-encode to take effect. Without this flag the
+      // task would fall through both branches and "complete" without ever
+      // writing the output file (the original ghost-completion bug).
+      const needsReencode =
+        !needsFrameProcessing &&
+        !needsSubtitle &&
+        ((qualityPreset.bitrateMultiplier && qualityPreset.bitrateMultiplier > 1) ||
+         qualityPreset.hdr === true);
 
       // Output file naming
       const outputFileName = this._generateOutputName(task.fileName, qualityPreset, frameRatePreset);
@@ -195,7 +214,7 @@ class TaskQueue extends EventEmitter {
       const finalOutputPath = path.join(task.outputDir, outputFileName);
 
       // Dynamic progress boundaries
-      const bounds = this._calculateProgressBounds(needsUpscale, needsInterpolate, needsSubtitle, needsFrameProcessing);
+      const bounds = this._calculateProgressBounds(needsUpscale, needsInterpolate, needsSubtitle, needsFrameProcessing, needsReencode);
 
       let srtPath = null;
 
@@ -211,6 +230,15 @@ class TaskQueue extends EventEmitter {
         }
 
         // --- Phase 1: Extract frames ---
+        // Disk guard: decode writes one PNG per source frame to the temp
+        // drive. Abort early if that drive is already critically low.
+        await this._checkDiskBeforePhase(
+          task, tempBase, 'decode',
+          estimateTempBytes({
+            sourceWidth, sourceHeight, sourceFps, sourceDuration,
+            targetWidth: sourceWidth, targetHeight: sourceHeight, targetFps: sourceFps,
+          })
+        );
         task.phase = 'decode';
         task.progress = bounds.decode.start;
         this._emitTaskUpdate(task);
@@ -264,6 +292,10 @@ class TaskQueue extends EventEmitter {
           finalUpscaleDir = upscaledDir;
 
           if (task.status === 'cancelled') { this._stopProgressPolling(progressTimer); return; }
+
+          // Source frames have been consumed by the upscaler; free the disk
+          // before interpolation/encode rather than holding both sets.
+          this._cleanupStageDir(framesDir);
         }
 
         // --- Phase 3: Frame interpolation (RIFE) ---
@@ -277,12 +309,19 @@ class TaskQueue extends EventEmitter {
           const totalInterpolatedFrames = totalSourceFrames * Math.pow(2, rifePasses);
           startProgressPolling(interpolatedDir, totalInterpolatedFrames, bounds.interpolate.start, bounds.interpolate.span);
 
+          // RIFE operates on the already-upscaled frames, so the resolution it
+          // sees is the upscale output (sourceHeight * scaleFactor), not the
+          // original. Forwarded so RIFE can enable UHD mode for 4K content.
+          const rifeInputHeight = needsUpscale
+            ? sourceHeight * scaleFactor
+            : sourceHeight;
+
           const rifeResult = await this.rifeService.processMultiPass(
             finalUpscaleDir,
             interpolatedDir,
             sourceFps,
             targetFps,
-            { gpuId: 0 },
+            { gpuId: 0, sourceHeight: rifeInputHeight },
             (progress) => {
               const newP = bounds.interpolate.start + progress.progress * bounds.interpolate.span;
               if (newP > task.progress) {
@@ -295,9 +334,12 @@ class TaskQueue extends EventEmitter {
           finalFramesDir = rifeResult.outputDir;
 
           if (task.status === 'cancelled') { this._stopProgressPolling(progressTimer); return; }
+
+          // Upscaled frames have been consumed by the interpolator.
+          this._cleanupStageDir(upscaledDir);
         }
 
-        // --- Phase 4: Subtitle generation (Whisper ASR → SRT) ---
+        // --- Phase 4: Subtitle generation (ASR → SRT → translate to Chinese) ---
         // This is an independent step after frame processing, as the user
         // requested it to be the "third step" of the workflow.
         if (needsSubtitle) {
@@ -309,17 +351,21 @@ class TaskQueue extends EventEmitter {
           if (!fs.existsSync(tempBase)) {
             fs.mkdirSync(tempBase, { recursive: true });
           }
+          // ASR produces the source-language SRT (e.g. Japanese);
+          // translateSRT then converts it to Chinese. The burn step uses
+          // the final translated file.
+          const rawSrtPath = path.join(tempBase, 'subtitles_raw.srt');
           srtPath = path.join(tempBase, 'subtitles.srt');
 
+          // ASR: maps its 0-1 progress onto the first 60% of the subtitle span
           await this.subtitleService.generateSubtitles(
             task.filePath,
-            srtPath,
+            rawSrtPath,
             {
               language: 'auto',
               onProgress: (p) => {
-                // Map 0-1 progress to the subtitle phase's progress span
                 const subProgress = (p.progress !== undefined && p.progress !== null) ? p.progress : 0;
-                const newP = bounds.subtitle.start + subProgress * bounds.subtitle.span;
+                const newP = bounds.subtitle.start + subProgress * 0.6 * bounds.subtitle.span;
                 if (newP > task.progress) {
                   task.progress = newP;
                   this._emitTaskUpdate(task);
@@ -329,9 +375,45 @@ class TaskQueue extends EventEmitter {
           );
 
           if (task.status === 'cancelled') { return; }
+
+          // Translate source-language SRT → Chinese (ja/en → zh).
+          // If translation is unavailable (script missing), fall back to
+          // the raw SRT so the task still completes with subtitles, just
+          // not translated. This is best-effort, never fatal.
+          try {
+            await this.subtitleService.translateSRT(
+              rawSrtPath,
+              srtPath,
+              {
+                onProgress: (p) => {
+                  const trProgress = (p.progress !== undefined && p.progress !== null) ? p.progress : 0;
+                  const newP = bounds.subtitle.start + (0.6 + trProgress * 0.4) * bounds.subtitle.span;
+                  if (newP > task.progress) {
+                    task.progress = newP;
+                    this._emitTaskUpdate(task);
+                  }
+                },
+              }
+            );
+          } catch (trErr) {
+            // Translation failed — copy the raw SRT so burn-in still works.
+            try { fs.copyFileSync(rawSrtPath, srtPath); } catch (_) {}
+          }
+
+          if (task.status === 'cancelled') { return; }
         }
 
         // --- Phase 5: Encode (NVENC) ---
+        // Disk guard: encode reads interpolated/upscaled frames and writes
+        // the raw output video to the temp drive.
+        await this._checkDiskBeforePhase(
+          task, tempBase, 'encode',
+          estimateTempBytes({
+            sourceWidth: targetWidth, sourceHeight: targetHeight,
+            sourceFps: targetFps, sourceDuration,
+            targetWidth, targetHeight, targetFps,
+          })
+        );
         task.phase = 'encode';
         task.progress = bounds.encode.start;
         this._emitTaskUpdate(task);
@@ -370,6 +452,10 @@ class TaskQueue extends EventEmitter {
 
         if (task.status === 'cancelled') { this._stopProgressPolling(progressTimer); return; }
 
+        // Encoded video is now in rawOutputPath; the (large) frame tree is
+        // no longer needed.
+        this._cleanupStageDir(finalFramesDir);
+
         // --- Phase 6: Mux audio (with optional subtitle burn-in) ---
         this._stopProgressPolling(progressTimer);
         task.phase = 'mux';
@@ -378,10 +464,13 @@ class TaskQueue extends EventEmitter {
 
         await this.ffmpegService.muxAudio(
           task.filePath, rawOutputPath, finalOutputPath,
-          { srtPath },
+          { srtPath, subtitleStyle: buildSubtitleStyle(sourceHeight) },
           (proc) => { task.childProcess = proc; }
         );
         task.childProcess = null;
+
+        // Mux is the last consumer of rawOutputPath.
+        this._cleanupStageDir(rawOutputPath);
 
       // =====================================================
       //  BRANCH B: Subtitle-only pipeline (no frame processing)
@@ -393,21 +482,23 @@ class TaskQueue extends EventEmitter {
           fs.mkdirSync(tempBase, { recursive: true });
         }
 
-        // --- Phase: Subtitle generation ---
+        // --- Phase: Subtitle generation (ASR → SRT → translate to Chinese) ---
         task.phase = 'subtitle';
         task.progress = bounds.subtitle.start;
         this._emitTaskUpdate(task);
 
+        // ASR → source-language SRT; translateSRT → Chinese SRT.
+        const rawSrtPathB = path.join(tempBase, 'subtitles_raw.srt');
         srtPath = path.join(tempBase, 'subtitles.srt');
 
         await this.subtitleService.generateSubtitles(
           task.filePath,
-          srtPath,
+          rawSrtPathB,
           {
             language: 'auto',
             onProgress: (p) => {
               const subProgress = (p.progress !== undefined && p.progress !== null) ? p.progress : 0;
-              const newP = bounds.subtitle.start + subProgress * bounds.subtitle.span;
+              const newP = bounds.subtitle.start + subProgress * 0.6 * bounds.subtitle.span;
               if (newP > task.progress) {
                 task.progress = newP;
                 this._emitTaskUpdate(task);
@@ -415,6 +506,30 @@ class TaskQueue extends EventEmitter {
             },
           }
         );
+
+        if (task.status === 'cancelled') { return; }
+
+        // Translate source-language SRT → Chinese. Best-effort: if the
+        // translator is unavailable we fall back to the raw SRT so the
+        // video still gets (untranslated) subtitles burned in.
+        try {
+          await this.subtitleService.translateSRT(
+            rawSrtPathB,
+            srtPath,
+            {
+              onProgress: (p) => {
+                const trProgress = (p.progress !== undefined && p.progress !== null) ? p.progress : 0;
+                const newP = bounds.subtitle.start + (0.6 + trProgress * 0.4) * bounds.subtitle.span;
+                if (newP > task.progress) {
+                  task.progress = newP;
+                  this._emitTaskUpdate(task);
+                }
+              },
+            }
+          );
+        } catch (trErr) {
+          try { fs.copyFileSync(rawSrtPathB, srtPath); } catch (_) {}
+        }
 
         if (task.status === 'cancelled') { return; }
 
@@ -427,6 +542,55 @@ class TaskQueue extends EventEmitter {
           task.filePath,
           srtPath,
           finalOutputPath,
+          (proc) => { task.childProcess = proc; },
+          { height: sourceHeight }
+        );
+        task.childProcess = null;
+
+        if (task.status === 'cancelled') { return; }
+      }
+
+      // =====================================================
+      //  BRANCH C: Re-encode only (bitrate / HDR presets, no frame
+      //  processing, no subtitle). Transcodes the original video with
+      //  NVENC applying the new bitrate / HDR metadata in a single pass.
+      //  Without this branch the bitrate/HDR presets would "complete"
+      //  without ever writing the output file.
+      // =====================================================
+      else if (needsReencode) {
+        // --- Phase: NVENC re-encode ---
+        task.phase = 'encode';
+        task.progress = bounds.encode.start;
+        this._emitTaskUpdate(task);
+
+        // Ensure tempBase exists (output goes directly to finalOutputPath,
+        // but tempBase is cleaned up on completion like the other branches).
+        if (!fs.existsSync(tempBase)) {
+          fs.mkdirSync(tempBase, { recursive: true });
+        }
+
+        const bitrate = this._calculateBitrate(
+          sourceWidth, sourceHeight, sourceFps, qualityPreset
+        );
+
+        await this.ffmpegService.reencode(
+          task.filePath,
+          finalOutputPath,
+          {
+            width: sourceWidth,
+            height: sourceHeight,
+            fps: sourceFps,
+            bitrate,
+            codec: 'h264',
+            hdr: qualityPreset.hdr || false,
+          },
+          (progress) => {
+            const newP = bounds.encode.start + progress.progress * bounds.encode.span;
+            if (newP > task.progress) {
+              task.progress = newP;
+              this._emitTaskUpdate(task);
+            }
+          },
           (proc) => { task.childProcess = proc; }
         );
         task.childProcess = null;
@@ -440,7 +604,11 @@ class TaskQueue extends EventEmitter {
       task.outputPath = finalOutputPath;
       task.endTime = Date.now();
       this._emitTaskUpdate(task);
-      this.emit('complete', { taskId: task.id, outputPath: finalOutputPath });
+      this.emit('complete', {
+        taskId: task.id,
+        outputPath: finalOutputPath,
+        elapsed: task.startTime ? (task.endTime - task.startTime) / 1000 : 0,
+      });
 
       // Cleanup temp (fire-and-forget)
       this._cleanupTemp(tempBase);
@@ -451,7 +619,11 @@ class TaskQueue extends EventEmitter {
       task.error = this._humanizeError(err, task.phase);
       task.endTime = Date.now();
       this._emitTaskUpdate(task);
-      this.emit('error', { taskId: task.id, error: task.error });
+      this.emit('error', {
+        taskId: task.id,
+        error: task.error,
+        elapsed: task.startTime ? (task.endTime - task.startTime) / 1000 : 0,
+      });
 
       // Cleanup temp (fire-and-forget)
       this._cleanupTemp(tempBase);
@@ -470,12 +642,19 @@ class TaskQueue extends EventEmitter {
    *
    * Returns { phaseName: { start: 0-1, span: 0-1 }, ... } for active phases.
    */
-  _calculateProgressBounds(needsUpscale, needsInterpolate, needsSubtitle, needsFrameProcessing) {
+  _calculateProgressBounds(needsUpscale, needsInterpolate, needsSubtitle, needsFrameProcessing, needsReencode) {
     // Subtitle-only pipeline: simpler two-phase bounds
     if (!needsFrameProcessing && needsSubtitle) {
       return {
         subtitle: { start: 0, span: 0.6 },
         encode: { start: 0.6, span: 0.4 },
+      };
+    }
+    // Reencode-only pipeline (bitrate / HDR presets, no frame processing,
+    // no subtitle): a single encode phase covers the whole progress bar.
+    if (!needsFrameProcessing && needsReencode) {
+      return {
+        encode: { start: 0, span: 1 },
       };
     }
 
@@ -522,6 +701,14 @@ class TaskQueue extends EventEmitter {
     if (/cuda|hwaccel|cannot open|no capable|not supported/i.test(raw)) {
       return `${stage}失败：CUDA 硬件加速不可用。请确认已安装 NVIDIA 显卡驱动，或检查视频编码格式是否支持。`;
     }
+    // ENOENT: child binary itself is missing.
+    // MUST come before the generic "no such file / not found" rule below,
+    // because spawn errors look like "spawn realesrgan ENOENT" and contain
+    // the substring "enoent" — without this ordering they get mislabelled
+    // as "input video file missing".
+    if (/ENOENT/.test(raw) || /Failed to start/i.test(raw)) {
+      return `${stage}失败：找不到可执行文件。请运行 npm run check-env 检查依赖。`;
+    }
     // Input file not found / permission denied
     if (/no such file|not found|enoent/i.test(raw) && !/model/i.test(raw)) {
       return `${stage}失败：找不到输入文件或路径无效。请确认视频文件未被移动或删除。`;
@@ -533,10 +720,6 @@ class TaskQueue extends EventEmitter {
     if (/model/i.test(raw) && /(missing|not found|invalid|cannot)/i.test(raw)) {
       const tool = phase === 'upscale' ? 'Real-ESRGAN' : phase === 'interpolate' ? 'RIFE' : '处理';
       return `${stage}失败：模型文件缺失或损坏。请重新下载 ${tool} 模型到 resources/bin/models/。`;
-    }
-    // ENOENT: child binary itself is missing
-    if (/ENOENT/.test(raw) || /Failed to start/i.test(raw)) {
-      return `${stage}失败：找不到可执行文件。请运行 npm run check-env 检查依赖。`;
     }
     // FFmpeg "Invalid data found" — usually corrupt file or unsupported codec
     if (/invalid data/i.test(raw)) {
@@ -570,10 +753,15 @@ class TaskQueue extends EventEmitter {
   }
 
   _getOptimalTileSize(width) {
-    // RTX 4060 has 8GB VRAM
-    if (width >= 3840) return 300; // 4K needs smaller tiles
-    if (width >= 2560) return 400;
-    return 512;
+    // Tile size trades VRAM for speed: bigger tiles → fewer tiles → less
+    // kernel-launch overhead and better GPU utilization, at the cost of peak
+    // memory. Calibrated for RTX 4060 (8GB VRAM) with headroom for the OS /
+    // display. tileSize 0 means "auto" (process the whole image as one tile)
+    // which is fastest when it fits — used for small source resolutions.
+    if (width >= 3840) return 400;  // 4K output: 400px tiles stay within VRAM
+    if (width >= 2560) return 512;  // 1440p output
+    if (width >= 1920) return 768;  // 1080p output
+    return 0;                        // ≤720p: auto (single-tile), fastest
   }
 
   _generateOutputName(originalName, qualityPreset, frameRatePreset) {
@@ -591,11 +779,15 @@ class TaskQueue extends EventEmitter {
     // Throttle to at most 8 IPC sends per second per task
     if (now - task._lastEmit < 125 && task.progress < 1) return;
     task._lastEmit = now;
+    // startTime (ms epoch) is exposed so the renderer can run a local
+    // 1-second ticker between server pushes — otherwise the elapsed display
+    // freezes during phases that don't emit progress (mux, subtitle burn).
     this.emit('progress', {
       taskId: task.id,
       status: task.status,
       phase: task.phase,
       progress: task.progress,
+      startTime: task.startTime || null,
       elapsed: task.startTime ? (now - task.startTime) / 1000 : 0,
     });
   }
@@ -610,6 +802,61 @@ class TaskQueue extends EventEmitter {
     try {
       await fs.promises.rm(tempBase, { recursive: true, force: true });
     } catch (_) { /* already gone or permission denied; ignore */ }
+  }
+
+  /**
+   * Best-effort, fire-and-forget removal of a single stage's frame
+   * directory once it has been consumed by the next stage. Deleting stage
+   * outputs incrementally (instead of all at once at task end) keeps the
+   * peak disk usage roughly halved for the common upscale→interpolate→encode
+   * pipeline. Never awaited so it can't stall the pipeline.
+   */
+  _cleanupStageDir(dir) {
+    if (!dir) return;
+    fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+
+  /**
+   * Mid-processing disk guard. Called before each disk-heavy phase to catch
+   * a drive filling up partway through (a 4K upscale can produce 100+ GB of
+   * intermediate frames). If the temp drive is critically low we emit a
+   * 'warning' event and throw, which the caller's try/catch turns into a
+   * task error via _humanizeError — so the task stops cleanly instead of
+   * crashing on a write failure deep in FFmpeg.
+   *
+   * Best-effort: if the free-space probe itself fails we proceed, since a
+   * false-positive block is worse than letting the phase attempt.
+   *
+   * @param {object} task   - the running task (for the warning payload)
+   * @param {string} tempBase - the temp dir whose drive we check
+   * @param {string} phase  - label for the about-to-run phase
+   * @param {number} neededBytes - conservative estimate this phase will add
+   */
+  async _checkDiskBeforePhase(task, tempBase, phase, neededBytes) {
+    const drive = path.parse(tempBase).root;
+    if (!drive) return;
+    let check;
+    try {
+      check = await checkDriveSpace(drive, neededBytes);
+    } catch (_) { return; /* probe failed — don't block */ }
+    if (check.unknown) return;
+    if (!check.ok && check.freeBytes < neededBytes) {
+      this.emit('warning', {
+        kind: 'disk-space',
+        severity: check.fatal ? 'fatal' : 'warn',
+        taskId: task.id,
+        drive,
+        phase,
+        message: `磁盘 ${drive} 空间不足，已中止${PHASE_LABEL[phase] || phase}阶段：` +
+                 `需要约 ${formatBytesLocal(neededBytes)}，仅剩 ${formatBytesLocal(check.freeBytes)}。` +
+                 `请清理该盘空间后重试。`,
+        freeBytes: check.freeBytes,
+        requiredBytes: neededBytes,
+      });
+      throw new Error(
+        `disk-full on ${drive} before ${phase}: need ${neededBytes}, free ${check.freeBytes}`
+      );
+    }
   }
 
   _getResults() {

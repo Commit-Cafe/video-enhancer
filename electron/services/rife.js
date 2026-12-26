@@ -80,9 +80,16 @@ class RifeService {
     const {
       multiplier = 2,     // 2x, 4x interpolation
       gpuId = 0,
-      tileSize = 400,
+      // This rife-ncnn-vulkan build has NO -t (tile size) flag — passing it
+      // makes RIFE print its usage and exit non-zero, which surfaced as
+      // "插帧失败" with the help text in the error. Instead, large source
+      // resolutions are handled via -u (UHD mode), which internally picks a
+      // bigger tile / lower-memory path. Kept in opts for API compat only.
+      tileSize = 0,
+      // sourceHeight lets us decide whether to enable UHD mode. Set by
+      // processMultiPass from the task's resolution so we don't OOM on 4K.
+      sourceHeight = 0,
       model = 'rife-v4.6',
-      totalFrames = 0,
     } = opts;
 
     if (!fs.existsSync(outputDir)) {
@@ -101,6 +108,13 @@ class RifeService {
       '-g', String(gpuId),
       '-j', '1:2:2',
     ];
+
+    // UHD mode for ≥4K input (roughly 2160px tall). Without it RIFE OOMs on
+    // RTX 4060 (8GB) at 4K. tileSize from opts is ignored — this build has
+    // no -t flag.
+    if (sourceHeight >= 2160) {
+      args.push('-u');
+    }
 
     // -n specifies target frame count multiplier. Append to end of args
     // rather than splicing at a fixed position so argument order changes
@@ -204,6 +218,10 @@ class RifeService {
       await this.processFrames(currentDir, passOutputDir, {
         ...opts,
         multiplier: 2,
+        // sourceHeight is forwarded so each pass can re-evaluate UHD mode
+        // against the (doubled) frame count; resolution is unchanged across
+        // passes so the same flag decision applies.
+        sourceHeight: opts.sourceHeight || 0,
       }, progressWrapper, spawnWrapper);
 
       currentMultiplier *= 2;

@@ -1,5 +1,4 @@
 const { spawn, execFile } = require('child_process');
-const path = require('path');
 const fs = require('fs');
 const util = require('util');
 const { findBin, findModelDir } = require('./binPaths');
@@ -67,6 +66,27 @@ class RealEsrganService {
   }
 
   /**
+   * Pick the -j load:process:save thread config based on scale factor and
+   * tile size.
+   *
+   * Real-ESRGAN's `-j` controls parallelism for the three pipeline stages
+   * (decode PNG → GPU inference → encode PNG). Larger outputs make the GPU
+   * stage dominant, so more process workers keep the GPU saturated while the
+   * CPU handles PNG I/O in parallel. Tuned conservatively for 8GB VRAM:
+   * x4 upscale is the heaviest (fewer workers to avoid VRAM pressure),
+   * x2 upscale can afford more.
+   *
+   * Format is `load:process:save`.
+   */
+  _getThreadConfig(scaleFactor, tileSize) {
+    // tileSize 0 means "auto" (whole image per tile). Small images / large
+    // tiles → few tiles → don't fan out a huge process pool.
+    if (scaleFactor >= 4) return '1:4:2';  // 4K output: heavy GPU work, 4 workers
+    if (scaleFactor === 3) return '1:4:2';
+    return '1:3:2';                          // 2x upscale: lighter, 3 workers
+  }
+
+  /**
    * Process a directory of frames through Real-ESRGAN.
    *
    * @param {string} inputDir  - Directory containing source frames
@@ -80,10 +100,16 @@ class RealEsrganService {
       model = null,
       gpuId = 0,
       tileSize = 400,  // Safe default; CLI overrides per scale factor
-      totalFrames = 0,
+      // -j load:process:save thread config. RTX 4060 (8GB VRAM) can keep the
+      // GPU fed with more concurrent tiles than the conservative 1:2:2 we
+      // used before. Bigger output frames benefit from more process workers
+      // because each tile spends longer on the GPU and the CPU-side pipeline
+      // (PNG load/save) becomes the bottleneck. Caller may override.
+      threadConfig = null,
     } = opts;
 
     const modelName = model || this.getModelName(scaleFactor);
+    const jobs = threadConfig || this._getThreadConfig(scaleFactor, tileSize);
 
     // Ensure output directory exists
     if (!fs.existsSync(outputDir)) {
@@ -97,7 +123,7 @@ class RealEsrganService {
       '-n', modelName,
       '-g', String(gpuId),
       '-t', String(tileSize),
-      '-j', '1:2:2', // Thread config: load:process:save (conservative for 8GB VRAM)
+      '-j', jobs,
       '-f', 'png',
     ];
 
@@ -107,7 +133,6 @@ class RealEsrganService {
 
     return new Promise((resolve, reject) => {
       const proc = spawn(this.binPath, args);
-      let stdoutData = '';
       let stderrData = '';
 
       if (typeof onSpawn === 'function') {
@@ -131,9 +156,7 @@ class RealEsrganService {
       };
 
       proc.stdout.on('data', (data) => {
-        const text = data.toString();
-        stdoutData += text;
-        parseProgress(text);
+        parseProgress(data.toString());
       });
 
       proc.stderr.on('data', (data) => {

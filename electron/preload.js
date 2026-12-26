@@ -30,6 +30,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Open external URL safely
   openExternal: (url) => shell.openExternal(url),
 
+  // Reveal a file in the OS file manager (Explorer on Windows). Used by the
+  // task-complete card's "open folder" button.
+  showItemInFolder: (filePath) => shell.showItemInFolder(filePath),
+
   // Confirmation dialog
   confirmDialog: (options) => ipcRenderer.invoke('dialog:confirm', options),
 

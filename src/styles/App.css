@@ -10,6 +10,10 @@
   --bg-secondary: #FFFFFF;
   --bg-card: #FFFFFF;
   --bg-hover: #EEF0F0;
+  /* Subtle inset surface used for small stat rows (GPU panel, etc.).
+     Previously referenced but never defined, which silently made those
+     backgrounds transparent. */
+  --surface: #F1F0ED;
   --bg-selected: #CCFBF1;
   --border: #E2DFDA;
   --border-active: #0D9488;
@@ -751,39 +755,36 @@ body {
 
 /* ===== Task Queue Drawer ===== */
 .task-queue {
-  position: fixed;
-  bottom: 0;
-  left: 0;
-  right: 0;
+  width: 320px;
+  flex-shrink: 0;
   background: var(--bg-secondary);
-  border-top: 1px solid var(--border);
-  box-shadow: 0 -4px 24px rgba(0, 0, 0, 0.08);
-  z-index: 100;
-  transition: transform 0.35s cubic-bezier(0.4, 0, 0.2, 1);
-  max-height: 60vh;
+  border-right: 1px solid var(--border);
+  box-shadow: 2px 0 24px rgba(0, 0, 0, 0.04);
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  transition: width 0.3s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 .task-queue.drawer-collapsed {
-  transform: translateY(calc(100% - 48px));
+  width: 48px;
 }
 
 .task-queue.drawer-expanded {
-  transform: translateY(0);
+  width: 320px;
 }
 
 .task-queue-toggle {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 12px 24px;
+  gap: 8px;
+  padding: 12px 14px;
   cursor: pointer;
   user-select: none;
   flex-shrink: 0;
   position: relative;
   transition: background 0.15s;
+  border-bottom: 1px solid var(--border);
 }
 
 .task-queue-toggle:hover {
@@ -799,18 +800,21 @@ body {
   top: 6px;
   left: 50%;
   transform: translateX(-50%);
+  display: none; /* handle was for the bottom drawer; unused in sidebar layout */
 }
 
 .task-queue-toggle-left {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 
 .task-queue-toggle-icon {
   transition: transform 0.3s ease;
   font-size: 14px;
   color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .drawer-expanded .task-queue-toggle-icon {
@@ -818,23 +822,34 @@ body {
 }
 
 .task-queue-toggle-title {
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text-primary);
+  white-space: nowrap;
+}
+
+/* When collapsed, hide the title / progress / gpu, keep only the icon */
+.drawer-collapsed .task-queue-toggle-title,
+.drawer-collapsed .task-queue-toggle-progress,
+.drawer-collapsed .task-queue-body {
+  display: none;
 }
 
 .task-queue-toggle-progress {
   display: flex;
   align-items: center;
   gap: 8px;
+  margin-left: auto;
+  min-width: 0;
 }
 
 .task-queue-toggle-bar {
-  width: 100px;
+  width: 70px;
   height: 4px;
   background: var(--border);
   border-radius: 2px;
   overflow: hidden;
+  flex-shrink: 0;
 }
 
 .task-queue-toggle-bar-fill {
@@ -851,9 +866,41 @@ body {
   text-align: right;
 }
 
+.task-queue-toggle-gpu {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: var(--surface);
+}
+
+.task-queue-toggle-gpu.gpu-warn {
+  color: var(--error);
+  background: rgba(255, 107, 107, 0.12);
+}
+
+/* GPU stats row inside the expanded task-queue header */
+.task-queue-gpu-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 6px 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+  background: var(--surface);
+  border-radius: var(--radius);
+}
+
+.task-queue-gpu-row.gpu-warn {
+  color: var(--error);
+  background: rgba(255, 107, 107, 0.12);
+}
+
 .task-queue-body {
   flex: 1;
-  padding: 0 24px 10px;
+  padding: 0 14px 10px;
   overflow-y: auto;
   min-height: 0;
 }
@@ -1035,16 +1082,27 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
+}
+
+/* Groups the status badge + inline cancel button on the right side of the
+   header. Previously the cancel button was position:absolute and sat on top
+   of the status badge, hiding it. Now they flow as flex siblings. */
+.task-item-header-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .task-item-name {
   font-size: 12px;
   font-weight: 500;
   flex: 1;
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  margin-right: 10px;
 }
 
 .task-status {
@@ -1068,17 +1126,23 @@ body {
 
 .task-progress {
   margin-top: 6px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .task-phase-label {
   font-size: 11px;
   color: var(--teal);
-  margin-bottom: 3px;
+  /* Phase label sits on its own line above the bar. flex-basis 100% forces
+     a wrap before the bar/percent/elapsed row. */
+  flex: 0 0 100%;
 }
 
 .task-progress .progress-bar-bg {
   height: 4px;
-  margin-top: 3px;
+  /* margin-top removed — the parent flex gap handles spacing now. */
 }
 
 .task-progress .progress-text {
@@ -1091,10 +1155,27 @@ body {
   margin-left: 6px;
 }
 
+/* Final duration shown on completed / errored / cancelled task cards.
+   Mirrors the "已用时" line above but for terminal states, where the live
+   block is unmounted. */
+.task-final-time {
+  margin-top: 5px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 .task-output {
   margin-top: 5px;
   font-size: 11px;
   color: var(--success);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.task-output-path {
+  flex: 1;
+  min-width: 0;
   word-break: break-all;
 }
 
@@ -1102,12 +1183,21 @@ body {
   margin-top: 5px;
   font-size: 11px;
   color: var(--error);
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
 }
 
-.btn-cancel-task {
-  position: absolute;
-  top: 8px;
-  right: 8px;
+.task-error-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-all;
+}
+
+/* Small inline action buttons inside task cards */
+.btn-open-folder,
+.btn-copy-error {
+  flex-shrink: 0;
   padding: 2px 8px;
   border: 1px solid var(--border);
   border-radius: 4px;
@@ -1116,6 +1206,28 @@ body {
   font-size: 11px;
   cursor: pointer;
   font-family: inherit;
+  white-space: nowrap;
+  transition: all 0.15s ease;
+}
+
+.btn-open-folder:hover,
+.btn-copy-error:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.btn-cancel-task {
+  /* Inline within .task-item-header-right (no longer position:absolute,
+     which overlapped the status badge). */
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  font-family: inherit;
+  white-space: nowrap;
   transition: border-color 0.15s, color 0.15s;
 }
 

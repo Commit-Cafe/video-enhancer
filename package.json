@@ -4,7 +4,7 @@
   "description": "Local video quality and frame rate enhancement tool powered by NVIDIA GPU",
   "main": "electron/main.js",
   "scripts": {
-    "dev": "concurrently \"vite\" \"wait-on http://localhost:5173 && electron .\"",
+    "dev": "concurrently \"vite\" \"wait-on http://127.0.0.1:51234 && electron .\"",
     "build": "vite build && electron-builder",
     "build:win": "vite build && electron-builder --win",
     "preview": "vite preview",

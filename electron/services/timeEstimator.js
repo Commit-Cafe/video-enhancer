@@ -66,15 +66,22 @@ class TimeEstimator {
     // Presets come from the shared catalogue so estimator and worker
     // never disagree about what a preset id means.
     const params = resolveParams(task);
-    const { qualityPreset, frameRatePreset } = params;
+    const { qualityPreset } = params;
     const totalSourceFrames = Math.ceil(sourceFps * duration);
 
     const needsUpscale = params.targetWidth > sourceWidth || params.targetHeight > sourceHeight;
     const needsInterpolate = params.targetFps > sourceFps;
     const needsSubtitle = !!task.subtitleEnabled;
+    // Bitrate / HDR presets trigger a full NVENC re-encode even though
+    // they don't change resolution or fps. Must mirror taskQueue's logic
+    // or the estimate would silently under-count these presets.
+    const needsReencode =
+      !needsUpscale && !needsInterpolate && !needsSubtitle &&
+      ((qualityPreset.bitrateMultiplier && qualityPreset.bitrateMultiplier > 1) ||
+       qualityPreset.hdr === true);
 
     // 如果无需任何处理，返回 ~0
-    if (!needsUpscale && !needsInterpolate && !needsSubtitle) {
+    if (!needsUpscale && !needsInterpolate && !needsSubtitle && !needsReencode) {
       return {
         totalSeconds: 0,
         formatted: '0秒',
@@ -82,7 +89,7 @@ class TimeEstimator {
       };
     }
 
-    // Phase 1: Decode
+    // Phase 1: Decode (only when we go through the frame pipeline)
     const decodeTime = needsUpscale || needsInterpolate
       ? duration * this.benchmarks.ffmpeg.decodeMultiplier
       : 0;
@@ -115,20 +122,30 @@ class TimeEstimator {
       }
     }
 
-    // Phase 4: Subtitle (Whisper ASR)
+    // Phase 4: Subtitle (ASR → SRT → translate to Chinese)
+    // Two sub-steps: speech recognition (SenseVoiceSmall) + LLM translation
+    // (HY-MT1.5-1.8B for ja/en→zh). The translation pass is the heavier one.
     let subtitleTime = 0;
     if (needsSubtitle) {
-      // Whisper large-v3 on RTX 4060 ≈ 0.05x realtime for transcribe
-      subtitleTime = duration * 0.08;
+      // ASR ≈ 0.08x realtime, translation ≈ 0.12x realtime on RTX 4060
+      subtitleTime = duration * 0.08 + duration * 0.12;
     }
 
-    // Phase 5: Encode (only if there's actual processing)
+    // Phase 5: Encode
+    // - Frame pipeline (upscale/interpolate): full encode of the output
+    // - Bitrate / HDR preset: full re-encode of the source at NVENC rate
+    // - Subtitle-only: lighter burn-in
     const encodeTime = (needsUpscale || needsInterpolate)
       ? duration * this.benchmarks.ffmpeg.encodeMultiplier
-      : (needsSubtitle ? duration * 0.15 : 0); // subtitle burn-in is lighter
+      : needsReencode
+        ? duration * this.benchmarks.ffmpeg.encodeMultiplier
+        : (needsSubtitle ? duration * 0.15 : 0);
 
     // Phase 6: Mux audio
-    const muxTime = this.benchmarks.ffmpeg.muxSeconds;
+    // The frame pipeline and subtitle-burn branch produce a silent video
+    // that needs a separate audio-mux pass. The re-encode branch (bitrate /
+    // HDR) muxes audio inline, so there's no standalone mux phase there.
+    const muxTime = needsReencode ? 0 : this.benchmarks.ffmpeg.muxSeconds;
 
     // Add 10% overhead for disk I/O and process startup
     const subtotal = decodeTime + upscaleTime + interpolateTime + subtitleTime + encodeTime + muxTime;

@@ -74,6 +74,17 @@ export default function App() {
       )}
 
       <main className="main-content">
+        <TaskQueue
+          tasks={tasks}
+          isProcessing={isProcessing}
+          isPaused={isPaused}
+          batchResult={batchResult}
+          onCancelTask={cancelTask}
+          onCancelAll={cancelAll}
+          onPause={pause}
+          onResume={resume}
+        />
+
         <div className="left-panel">
           <VideoUploader
             onImport={addViaDialog}
@@ -117,17 +128,6 @@ export default function App() {
           )}
         </div>
       </main>
-
-      <TaskQueue
-        tasks={tasks}
-        isProcessing={isProcessing}
-        isPaused={isPaused}
-        batchResult={batchResult}
-        onCancelTask={cancelTask}
-        onCancelAll={cancelAll}
-        onPause={pause}
-        onResume={resume}
-      />
     </div>
   );
 }

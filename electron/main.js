@@ -10,7 +10,7 @@ const TaskQueue = require('./services/taskQueue');
 const TimeEstimator = require('./services/timeEstimator');
 const SubtitleService = require('./services/subtitleService');
 const GpuMonitor = require('./services/gpuMonitor');
-const { checkDiskSpace, estimateTempBytes } = require('./services/diskSpace');
+const { estimateTempBytes } = require('./services/diskSpace');
 const { resolveParams } = require('./services/presets');
 const { VIDEO_EXTENSIONS } = require('./services/constants');
 const { Settings } = require('./services/settings');
@@ -21,6 +21,20 @@ let gpuMonitor = null;
 let settings = null;
 
 const isDev = app ? !app.isPackaged : true;
+
+// Keep all app data off C: drive — the user's C: drive is space-constrained.
+// This must run before app.whenReady() and before any app.getPath('userData'),
+// so it sits at module top level. We try D: first; if D: is missing/unwritable
+// we fall back to the platform default so the app still starts.
+try {
+  const DATA_DIR = 'D:\\VideoEnhancerData';
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  // Write-probe: confirm we can actually create a file there.
+  const probe = path.join(DATA_DIR, '.write-probe');
+  fs.writeFileSync(probe, 'ok');
+  fs.unlinkSync(probe);
+  app.setPath('userData', DATA_DIR);
+} catch (_) { /* D: unavailable — keep default userData on C: */ }
 
 /**
  * Pick a sensible default folder for native open dialogs.
@@ -70,8 +84,45 @@ function createWindow() {
     console.error('Page load failed:', errorCode, errorDesc);
   });
 
+  // Content Security Policy — injected as a response header so it applies
+  // before any renderer script runs (a <meta> tag is too late for Vite's
+  // injected module loader).
+  //
+  // - Production: strict, no unsafe-eval, only self + blob (video thumbnails).
+  // - Dev: Vite's source transform needs 'unsafe-eval', and HMR needs the
+  //   websocket + localhost connect sources. We open them only in dev.
+  const { session } = require('electron');
+  // - Dev: Vite's React Refresh injects an inline <script> preamble, and the
+  //   source transform needs 'unsafe-eval'. HMR needs the websocket + localhost
+  //   connect sources. We open them only in dev.
+  const scriptSrc = isDev
+    ? "script-src 'self' 'unsafe-eval' 'unsafe-inline'"
+    : "script-src 'self'";
+  const connectSrc = isDev
+    ? "connect-src 'self' blob: http://127.0.0.1:51234 ws://127.0.0.1:51234 http://localhost:51234 ws://localhost:51234"
+    : "connect-src 'self' blob:";
+  const csp = [
+    "default-src 'self'",
+    scriptSrc,
+    "style-src 'self' 'unsafe-inline'",   // Vite injects <style> for HMR
+    "img-src 'self' data: blob:",
+    "font-src 'self' data:",
+    "media-src 'self' blob:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    connectSrc,
+  ].join('; ') + ';';
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    callback({
+      responseHeaders: {
+        ...details.responseHeaders,
+        'Content-Security-Policy': [csp],
+      },
+    });
+  });
+
   if (isDev) {
-    mainWindow.loadURL('http://localhost:5173');
+    mainWindow.loadURL('http://127.0.0.1:51234');
     mainWindow.webContents.openDevTools();
   } else {
     mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
@@ -182,16 +233,23 @@ function initServices() {
 
   // Start batch processing
   ipcMain.handle('task:startBatch', async (_event, tasks) => {
-    // --- Pre-flight: best-effort disk space check ---
-    // We sum estimated temp bytes for every task and compare against
-    // the free space on the output drive. The result is sent to the
-    // renderer as a non-fatal warning so the user can abort before
-    // a 4K upscale fills their C: drive.
+    // --- Pre-flight: per-drive disk space check ---
+    // Temp frames are written to the SOURCE video's drive (taskQueue.js
+    // puts tempBase under path.parse(filePath).root), NOT the output dir.
+    // So we must check each source drive, plus the output drive. We sum
+    // estimated temp bytes per drive and check each independently.
     try {
-      let totalBytes = 0;
+      // Ensure output dir exists up front.
+      const outDir = (tasks[0] && tasks[0].outputDir) || os.tmpdir();
+      try {
+        if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+      } catch (_) { /* best effort */ }
+
+      // Group estimated temp bytes by drive root.
+      const perDriveBytes = new Map(); // driveRoot -> bytes
       for (const t of tasks) {
         const p = resolveParams(t);
-        totalBytes += estimateTempBytes({
+        const bytes = estimateTempBytes({
           sourceWidth: p.sourceWidth,
           sourceHeight: p.sourceHeight,
           sourceFps: p.sourceFps,
@@ -200,24 +258,60 @@ function initServices() {
           targetHeight: p.targetHeight,
           targetFps: p.targetFps,
         });
+        // Temp frames live on the source drive.
+        const srcDrive = path.parse(t.filePath || '').root || outDir;
+        perDriveBytes.set(srcDrive, (perDriveBytes.get(srcDrive) || 0) + bytes);
       }
-      // Output dir comes from the first task; all tasks in a batch
-      // share the same outputDir (App.jsx enforces this).
-      const outDir = (tasks[0] && tasks[0].outputDir) || os.tmpdir();
-      // Ensure the output directory exists before we start processing.
-      try {
-        if (!fs.existsSync(outDir)) {
-          fs.mkdirSync(outDir, { recursive: true });
+
+      // Check every involved drive. Any fatal shortage hard-blocks startup;
+      // a mere warn-level shortage is surfaced but does not block.
+      const { checkDriveSpace } = require('./services/diskSpace');
+      let fatalBlock = null;
+      const warnings = [];
+      for (const [drive, bytes] of perDriveBytes) {
+        const r = await checkDriveSpace(drive, bytes);
+        if (!r.ok && !r.unknown) {
+          if (r.fatal && !fatalBlock) fatalBlock = r;
+          else warnings.push(r);
         }
-      } catch (_) { /* best effort */ }
-      const check = await checkDiskSpace(outDir, totalBytes);
-      if (!check.ok && mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('task:warning', {
-          kind: 'disk-space',
-          message: check.message,
-          freeBytes: check.freeBytes,
-          requiredBytes: check.requiredBytes,
-        });
+      }
+      // Also check the output drive for the final video (much smaller, but
+      // still worth a non-fatal warning if it's nearly full).
+      const outDrive = path.parse(outDir).root || outDir;
+      if (!perDriveBytes.has(outDrive)) {
+        // Rough output size: ~1% of temp bytes (compressed video is far
+        // smaller than raw frames). Just warn, never fatal.
+        const outCheck = await checkDriveSpace(outDrive, Math.max(perDriveBytes.size ? Math.max(...perDriveBytes.values()) * 0.05 : 1024 * 1024, 1024 * 1024));
+        if (!outCheck.ok && !outCheck.unknown) warnings.push(outCheck);
+      }
+
+      if (fatalBlock) {
+        // Hard stop: do NOT start the batch. Tell the renderer why.
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('task:warning', {
+            kind: 'disk-space',
+            severity: 'fatal',
+            drive: fatalBlock.drive,
+            message: fatalBlock.message,
+            freeBytes: fatalBlock.freeBytes,
+            requiredBytes: fatalBlock.requiredBytes,
+          });
+        }
+        return { started: false, reason: 'disk-full', message: fatalBlock.message };
+      }
+
+      // Non-fatal warnings: surface them but proceed.
+      for (const w of warnings) {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('task:warning', {
+            kind: 'disk-space',
+            severity: 'warn',
+            drive: w.drive,
+            message: w.message,
+            freeBytes: w.freeBytes,
+            requiredBytes: w.requiredBytes,
+          });
+        }
       }
     } catch (_) { /* preflight is best-effort; never block the batch */ }
 
@@ -251,6 +345,7 @@ function initServices() {
     taskQueue.removeAllListeners('complete');
     taskQueue.removeAllListeners('error');
     taskQueue.removeAllListeners('batchComplete');
+    taskQueue.removeAllListeners('warning');
 
     taskQueue.on('progress', (data) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
@@ -270,6 +365,15 @@ function initServices() {
     taskQueue.on('batchComplete', (data) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('task:batchComplete', data);
+      }
+    });
+    // Mid-processing disk-full warnings emitted by taskQueue's per-phase
+    // checks. These are always non-fatal at the IPC layer (the task is
+    // already aborted by the time we emit), but we forward severity so the
+    // renderer can style them.
+    taskQueue.on('warning', (data) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('task:warning', data);
       }
     });
 

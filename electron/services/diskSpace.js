@@ -76,27 +76,76 @@ function estimateTempBytes(p) {
 }
 
 /**
- * Check whether `dir` has at least `requiredBytes` free.
- * Returns { ok, freeBytes, requiredBytes, message }.
- * `ok=false` is informational; the caller decides what to do.
+ * Pure shortage classifier — no I/O, so it's unit-testable.
+ *
+ * Given the free bytes actually available and the bytes a job needs, decide
+ * whether the situation is OK, a soft warning, or a fatal block. The
+ * `fatalThreshold` (default 0.5) sets the boundary: free space below
+ * `requiredBytes * fatalThreshold` is fatal.
+ *
+ * Returns { ok, fatal, message } — callers merge in drive/freeBytes/etc.
  */
-async function checkDiskSpace(dir, requiredBytes) {
+function classifySpace(freeBytes, requiredBytes, fatalThreshold = 0.5) {
+  if (freeBytes >= requiredBytes) {
+    return { ok: true, fatal: false, message: null };
+  }
+  const fatal = freeBytes < requiredBytes * fatalThreshold;
+  return {
+    ok: false,
+    fatal,
+    message: `需要 ${formatBytes(requiredBytes)}，仅剩 ${formatBytes(freeBytes)}` +
+             (fatal ? '（严重不足）' : ''),
+  };
+}
+
+/**
+ * Check whether `dir` has at least `requiredBytes` free.
+ * Returns { ok, freeBytes, requiredBytes, message, unknown, fatal }.
+ * `ok=false` is informational; the caller decides what to do.
+ *
+ * @param {number} [fatalThreshold=0.5] - When free space is below this
+ *   fraction of requiredBytes, `fatal` is set true so callers can hard-block
+ *   the operation instead of just warning. E.g. 0.5 means "needs 100GB but
+ *   only 40GB free → fatal; 60GB free → warn".
+ */
+async function checkDiskSpace(dir, requiredBytes, fatalThreshold = 0.5) {
   let freeBytes = 0;
   try {
     freeBytes = await getFreeBytes(dir);
   } catch (_) {
-    return { ok: true, freeBytes: 0, requiredBytes, message: null, unknown: true };
+    return { ok: true, freeBytes: 0, requiredBytes, message: null, unknown: true, fatal: false };
   }
-  if (freeBytes >= requiredBytes) {
-    return { ok: true, freeBytes, requiredBytes, message: null, unknown: false };
+  const verdict = classifySpace(freeBytes, requiredBytes, fatalThreshold);
+  if (verdict.ok) {
+    return { ok: true, freeBytes, requiredBytes, message: null, unknown: false, fatal: false };
   }
   return {
-    ok: false,
-    freeBytes,
-    requiredBytes,
-    unknown: false,
-    message: `磁盘空间不足：需要 ${formatBytes(requiredBytes)}，` +
-             `目标盘仅剩 ${formatBytes(freeBytes)}`,
+    ok: false, freeBytes, requiredBytes, unknown: false, fatal: verdict.fatal,
+    message: `磁盘空间不足：${verdict.message}`,
+  };
+}
+
+/**
+ * Check free space on a specific drive root (e.g. "D:\\", "E:\\").
+ * Convenience wrapper around getFreeBytes + the same ok/fatal logic as
+ * checkDiskSpace, but keyed by drive so callers can report WHICH drive is
+ * short when a batch spans multiple drives.
+ */
+async function checkDriveSpace(driveRoot, requiredBytes, fatalThreshold = 0.5) {
+  let freeBytes = 0;
+  try {
+    freeBytes = await getFreeBytes(driveRoot);
+  } catch (_) {
+    return { ok: true, drive: driveRoot, freeBytes: 0, requiredBytes, unknown: true, fatal: false };
+  }
+  const verdict = classifySpace(freeBytes, requiredBytes, fatalThreshold);
+  if (verdict.ok) {
+    return { ok: true, drive: driveRoot, freeBytes, requiredBytes, unknown: false, fatal: false };
+  }
+  return {
+    ok: false, drive: driveRoot, freeBytes, requiredBytes, unknown: false,
+    fatal: verdict.fatal,
+    message: `磁盘 ${driveRoot} 空间不足：${verdict.message}`,
   };
 }
 
@@ -111,5 +160,7 @@ module.exports = {
   getFreeBytes,
   estimateTempBytes,
   checkDiskSpace,
+  checkDriveSpace,
+  classifySpace,
   formatBytes,
 };

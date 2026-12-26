@@ -176,12 +176,24 @@ class SubtitleService {
 
   /**
    * Burn subtitles into a video (optional, uses FFmpeg subtitles filter).
+   *
+   * The SRT path MUST be escaped for the `subtitles` filter on Windows:
+   * backslashes and colons are special inside filter argument parsing
+   * (':' separates options, '\' is the escape char). An unescaped path
+   * like `E:\dir\sub.srt` makes FFmpeg fail with
+   * "Error opening output files: Invalid argument". We mirror the escaping
+   * used by FFmpegService.muxAudio for the same filter.
+   *
+   * @param {number} [opts.height] - Source video height; used to scale the
+   *   font so subtitles look right on both 1080p and 4K. Defaults to 1080.
    */
-  async burnSubtitles(videoPath, srtPath, outputPath, onSpawn = null) {
+  async burnSubtitles(videoPath, srtPath, outputPath, onSpawn = null, opts = {}) {
+    const escapedSrt = srtPath.replace(/\\/g, '/').replace(/:/g, '\\:');
+    const style = buildSubtitleStyle(opts.height);
     const args = [
       '-hide_banner', '-loglevel', 'info',
       '-i', videoPath,
-      '-vf', `subtitles=${srtPath}:force_style='FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2'`,
+      '-vf', `subtitles='${escapedSrt}':force_style='${style}'`,
       '-c:v', 'h264_nvenc',
       '-preset', 'p4',
       '-c:a', 'copy',
@@ -204,4 +216,34 @@ class SubtitleService {
   }
 }
 
+/**
+ * Build a libass `force_style` string for the FFmpeg `subtitles` filter.
+ *
+ * Font size scales with the source video height so subtitles are neither
+ * tiny on 4K nor gigantic on 720p. Outline/shadow/margins are tuned for
+ * readability without overflowing the screen — combined with the per-line
+ * wrapping done in srt_translate.py this keeps long Chinese lines on screen.
+ *
+ * @param {number} [videoHeight=1080]
+ * @returns {string} comma-separated libass style options
+ */
+function buildSubtitleStyle(videoHeight = 1080) {
+  // Scale font roughly with height: ~16 at 1080p, ~30 at 4K, ~11 at 720p.
+  const fontSize = Math.max(10, Math.round(videoHeight / 67));
+  const outline = videoHeight >= 2160 ? 3 : 2;
+  const marginV = Math.round(videoHeight / 49); // ~22 at 1080p, ~44 at 4K
+  return [
+    `FontSize=${fontSize}`,
+    'PrimaryColour=&H00FFFFFF',       // white
+    'OutlineColour=&H00000000',       // black outline
+    `Outline=${outline}`,
+    'Shadow=1',
+    'ShadowColour=&H80000000',
+    `MarginV=${marginV}`,
+    'Alignment=2',                    // bottom-center
+    'BorderStyle=1',                  // outline + opaque box off (use outline)
+  ].join(',');
+}
+
 module.exports = SubtitleService;
+module.exports.buildSubtitleStyle = buildSubtitleStyle;

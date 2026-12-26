@@ -83,10 +83,13 @@ describe('presets', () => {
       expect(r.targetFps).toBe(60);
     });
 
-    it('falls back to 1080p-to-4k for unknown quality ids', () => {
+    it('falls back to no-change for unknown quality ids', () => {
+      // Unknown quality ids resolve to "no-change" (keep source resolution)
+      // rather than a destructive 4K upscale. This is the safe default:
+      // a bad IPC payload should never silently trigger an expensive upscale.
       const r = resolveParams({ ...baseTask, qualityPreset: 'no-such-thing' });
       expect(r.qualityPreset).toEqual(
-        resolveParams({ ...baseTask, qualityPreset: '1080p-to-4k' }).qualityPreset
+        resolveParams({ ...baseTask, qualityPreset: 'no-change' }).qualityPreset
       );
     });
 
@@ -100,7 +103,7 @@ describe('presets', () => {
       // preset ids entirely. resolveParams should still produce a usable
       // object instead of throwing.
       const r = resolveParams({ width: 1280, height: 720, fps: 24, duration: 10 });
-      expect(r.targetWidth).toBe(3840); // 1080p-to-4k fallback
+      expect(r.targetWidth).toBe(1280); // no-change fallback (keep source)
       expect(r.targetFps).toBe(24);     // no-change fallback
     });
   });
